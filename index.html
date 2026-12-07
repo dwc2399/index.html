@@ -1,0 +1,194 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Dust Off</title>
+<style>
+  :root{color-scheme:light dark}
+  body{font:17px/1.5 system-ui,sans-serif;max-width:34rem;margin:0 auto;padding:24px 16px}
+  h1{margin:0}
+  input,select,button{font:inherit;padding:8px;max-width:100%;box-sizing:border-box}
+  button{cursor:pointer;border-radius:99px;padding:8px 18px;border:0;background:#1db954;color:#000;font-weight:600}
+  button:disabled{opacity:.4;cursor:default}
+  section{margin:24px 0}
+  code{overflow-wrap:anywhere}
+  #status{font-weight:600}
+</style>
+<h1>dust off</h1>
+<p>moves songs you haven't played in 5 years into their own playlist.</p>
+
+<section id="s-login">
+  <p>in your <a href="https://developer.spotify.com/dashboard" target="_blank">spotify developer app</a>, add this exact redirect URI:<br><code id="redirect"></code></p>
+  <input id="cid" placeholder="client ID" size="34">
+  <button id="login">log in with spotify</button>
+</section>
+
+<section id="s-app" hidden>
+  <p>1. your extended streaming history zip<br><input type="file" id="zip" accept=".zip" multiple></p>
+  <p>2. playlist to clean<br><select id="playlist"></select></p>
+  <button id="scan" disabled>find old songs</button>
+</section>
+
+<section id="s-result" hidden>
+  <ul id="list"></ul>
+  <p><a id="backup" download="moved_songs.csv">save a backup list</a></p>
+  <button id="move"></button>
+</section>
+<p id="status" role="status"></p>
+
+<script>
+const $ = id => document.getElementById(id);
+const REDIRECT = location.origin + location.pathname;
+const SCOPES = "playlist-read-private playlist-read-collaborative playlist-modify-private playlist-modify-public";
+const CUTOFF = Date.now() - (5 * 365 + 1) * 864e5;
+const say = t => $("status").textContent = t;
+let token, history, found;
+
+$("redirect").textContent = REDIRECT;
+try { $("cid").value = localStorage.getItem("cid") || ""; } catch {}
+
+const b64 = bytes => btoa(String.fromCharCode(...bytes)).replace(/\+/g, "-").replace(/\//g, "_").replace(/=/g, "");
+const random = () => b64(crypto.getRandomValues(new Uint8Array(48)));
+
+$("login").onclick = async () => {
+  const cid = $("cid").value.trim();
+  if (!cid) return say("paste your client ID first.");
+  const verifier = random(), state = random();
+  try { localStorage.setItem("cid", cid); } catch {}
+  sessionStorage.setItem("auth", JSON.stringify({ cid, verifier, state }));
+  const hash = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(verifier));
+  location.href = "https://accounts.spotify.com/authorize?" + new URLSearchParams({
+    client_id: cid, response_type: "code", redirect_uri: REDIRECT, scope: SCOPES, state,
+    code_challenge_method: "S256", code_challenge: b64(new Uint8Array(hash)) });
+};
+
+async function api(method, path, body) {
+  const url = path.startsWith("http") ? path : "https://api.spotify.com/v1" + path;
+  for (let i = 0; i < 5; i++) {
+    const res = await fetch(url, { method, body: body && JSON.stringify(body),
+      headers: { Authorization: "Bearer " + token, "Content-Type": "application/json" } });
+    if (res.status === 429) { // slow down
+      await new Promise(r => setTimeout(r, (Number(res.headers.get("Retry-After") || 5) + 1) * 1000));
+      continue;
+    }
+    const text = await res.text();
+    if (!res.ok) throw new Error(`spotify said no (${res.status}): ${text}`);
+    return text ? JSON.parse(text) : {};
+  }
+  throw new Error("spotify keeps asking us to slow down. try later.");
+}
+
+async function all(path) {
+  const out = [];
+  while (path) { const page = await api("GET", path); out.push(...page.items); path = page.next; }
+  return out;
+}
+
+// Small zip reader so the page needs no outside code.
+async function readZip(file, wanted) {
+  const buf = await file.arrayBuffer(), v = new DataView(buf), out = [];
+  let end = buf.byteLength - 22;
+  while (end >= 0 && v.getUint32(end, true) !== 0x06054b50) end--;
+  if (end < 0) throw new Error("that doesn't look like a zip file.");
+  let p = v.getUint32(end + 16, true);
+  for (let n = v.getUint16(end + 10, true); n > 0; n--) {
+    const method = v.getUint16(p + 10, true), size = v.getUint32(p + 20, true);
+    const nameLen = v.getUint16(p + 28, true), local = v.getUint32(p + 42, true);
+    const name = new TextDecoder().decode(new Uint8Array(buf, p + 46, nameLen));
+    p += 46 + nameLen + v.getUint16(p + 30, true) + v.getUint16(p + 32, true);
+    if (!wanted.test(name)) continue;
+    const start = local + 30 + v.getUint16(local + 26, true) + v.getUint16(local + 28, true);
+    let blob = new Blob([new Uint8Array(buf, start, size)]);
+    if (method === 8) blob = await new Response(blob.stream().pipeThrough(new DecompressionStream("deflate-raw"))).blob();
+    out.push(JSON.parse(await blob.text()));
+  }
+  return out;
+}
+
+const nameKey = (title, artist) => JSON.stringify([(title || "").toLowerCase().trim(), (artist || "").toLowerCase().trim()]);
+
+$("zip").onchange = async () => {
+  history = null; $("scan").disabled = true; $("s-result").hidden = true;
+  try {
+    const last = new Map();
+    let files = 0;
+    for (const file of $("zip").files) {
+      for (const rows of await readZip(file, /Streaming_History_Audio[^\/]*\.json$/)) {
+        files++;
+        for (const r of rows) {
+          if (!r.spotify_track_uri || r.ms_played < 30000) continue; // under 30s is a skip
+          const t = Date.parse(r.ts);
+          for (const k of [r.spotify_track_uri, nameKey(r.master_metadata_track_name, r.master_metadata_album_artist_name)])
+            if (!(last.get(k) >= t)) last.set(k, t);
+        }
+      }
+    }
+    if (!files) return say("no listening history in there. it needs to be the EXTENDED streaming history zip.");
+    history = last; $("scan").disabled = false; say("history loaded.");
+  } catch (e) { say(e.message); }
+};
+
+$("playlist").onchange = () => $("s-result").hidden = true;
+
+$("scan").onclick = async () => {
+  try {
+    say("looking..."); $("s-result").hidden = true;
+    const id = $("playlist").value, title = $("playlist").selectedOptions[0].textContent;
+    const songs = new Map();
+    for (const row of await all(`/playlists/${id}/items?limit=50`)) {
+      const s = row.item || row.track;
+      if (!s || s.type !== "track" || row.is_local || !row.added_at || Date.parse(row.added_at) > CUTOFF) continue;
+      const artist = s.artists?.[0]?.name || "";
+      const seen = [history.get(s.uri), history.get(nameKey(s.name, artist))].filter(Boolean);
+      const last = seen.length ? Math.max(...seen) : 0;
+      if (last < CUTOFF) songs.set(s.uri, [s.name, artist, last ? new Date(last).toISOString().slice(0, 10) : "no listen on record"]);
+    }
+    if (!songs.size) return say("nothing is 5+ years stale. nice.");
+    found = { id, title, songs };
+    $("list").replaceChildren(...[...songs.values()].map(([n, a, d]) =>
+      Object.assign(document.createElement("li"), { textContent: `${n} - ${a} (${d})` })));
+    const cell = x => `"${String(x).replace(/^[=+\-@]/, "'$&").replace(/"/g, '""')}"`;
+    const csv = [["song", "artist", "last played", "link"], ...[...songs].map(([u, i]) => [...i, u])]
+      .map(r => r.map(cell).join(",")).join("\n");
+    $("backup").href = URL.createObjectURL(new Blob([csv], { type: "text/csv" }));
+    $("move").textContent = `move ${songs.size} songs`; $("move").disabled = false;
+    $("s-result").hidden = false; say("nothing has changed yet.");
+  } catch (e) { say(e.message); }
+};
+
+$("move").onclick = async () => {
+  const { id, title, songs } = found, uris = [...songs.keys()];
+  if (!confirm(`move ${uris.length} songs out of "${title}"?`)) return;
+  $("move").disabled = true;
+  try {
+    say("moving...");
+    const made = await api("POST", "/me/playlists", { name: `${title} (old stuff)`, public: false });
+    // copy everything first, remove only once the whole copy worked
+    for (let i = 0; i < uris.length; i += 100)
+      await api("POST", `/playlists/${made.id}/items`, { uris: uris.slice(i, i + 100) });
+    for (let i = 0; i < uris.length; i += 100)
+      await api("DELETE", `/playlists/${id}/items`, { items: uris.slice(i, i + 100).map(uri => ({ uri })) });
+    say(`done. ${uris.length} songs are now in "${title} (old stuff)".`);
+  } catch (e) { say(e.message + " (check both playlists before trying again)"); }
+};
+
+(async () => {
+  const q = new URLSearchParams(location.search);
+  if (!q.has("code") && !q.has("error")) return;
+  window.history.replaceState(null, "", REDIRECT); // "history" is used above for listening data
+  try {
+    const auth = JSON.parse(sessionStorage.getItem("auth") || "null");
+    if (!q.has("code") || !auth || q.get("state") !== auth.state) return say("login didn't finish. try again.");
+    const res = await fetch("https://accounts.spotify.com/api/token", { method: "POST", body: new URLSearchParams({
+      grant_type: "authorization_code", code: q.get("code"), redirect_uri: REDIRECT,
+      client_id: auth.cid, code_verifier: auth.verifier }) });
+    if (!res.ok) throw new Error("login failed: " + await res.text());
+    token = (await res.json()).access_token;
+    const me = (await api("GET", "/me")).id;
+    const mine = (await all("/me/playlists?limit=50")).filter(p => p && p.owner.id === me);
+    $("playlist").replaceChildren(...mine.map(p => new Option(p.name, p.id)));
+    $("s-login").hidden = true; $("s-app").hidden = false;
+  } catch (e) { say(e.message); }
+})();
+</script>
+</html>
